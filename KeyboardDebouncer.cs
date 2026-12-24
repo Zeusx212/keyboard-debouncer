@@ -251,6 +251,15 @@ namespace KeyboardDebouncerApp
         private IntPtr hookHandle = IntPtr.Zero;
         private NativeMethods.HookProc hookDelegate;
         private RawInputSinkWindow sinkWindow;
+        private System.Windows.Forms.Timer watchdogTimer;
+
+        private readonly object logLock = new object();
+        private readonly Queue<string> pendingLogLines = new Queue<string>();
+
+        private long lastHookActivityTicks = Stopwatch.GetTimestamp();
+        private long lastRawInputTicks = 0;
+        private long lastHookRefreshTicks = Stopwatch.GetTimestamp();
+        private bool eventsSubscribed = false;
 
         public readonly object EngineLock = new object();
         public readonly Dictionary<ushort, KeyRecord> KeyRecords = new Dictionary<ushort, KeyRecord>();
@@ -294,6 +303,78 @@ namespace KeyboardDebouncerApp
             sinkWindow = new RawInputSinkWindow(this);
             RefreshDevices();
             InstallHook();
+
+            if (!eventsSubscribed)
+            {
+                SystemEvents.PowerModeChanged += OnPowerModeChanged;
+                SystemEvents.SessionSwitch += OnSessionSwitch;
+                eventsSubscribed = true;
+            }
+
+            if (watchdogTimer == null)
+            {
+                watchdogTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+                watchdogTimer.Tick += WatchdogTimer_Tick;
+                watchdogTimer.Start();
+            }
+
+            EnqueueLog(string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [STARTED] DebounceEngine active (Target: {1}, Threshold: {2}ms)",
+                DateTime.Now, TargetPattern, DebounceThresholdMs));
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume)
+            {
+                EmergencyUnstickKeys();
+                RefreshDevices();
+                ReinstallHook("PowerModes.Resume");
+            }
+        }
+
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.ConsoleConnect)
+            {
+                EmergencyUnstickKeys();
+                RefreshDevices();
+                ReinstallHook("SessionSwitch." + e.Reason);
+            }
+        }
+
+        private void WatchdogTimer_Tick(object sender, EventArgs e)
+        {
+            FlushLogs();
+
+            if (!IsActive) return;
+
+            long nowTicks = Stopwatch.GetTimestamp();
+            double freq = Stopwatch.Frequency;
+
+            if (hookHandle == IntPtr.Zero)
+            {
+                ReinstallHook("NullHookHandle");
+                return;
+            }
+
+            // Detect silent OS hook eviction: Raw Input saw a keystroke > 1.5s after last HookCallback activity
+            if (lastRawInputTicks > lastHookActivityTicks)
+            {
+                double gapSec = (lastRawInputTicks - lastHookActivityTicks) / freq;
+                if (gapSec > 1.5)
+                {
+                    ReinstallHook(string.Format("SilentHookDrop (RawInput ahead by {0:F1}s)", gapSec));
+                    return;
+                }
+            }
+
+            // Periodic idle refresh every 5 minutes if no hook activity for >= 30s
+            double sinceActivity = (nowTicks - lastHookActivityTicks) / freq;
+            double sinceRefresh = (nowTicks - lastHookRefreshTicks) / freq;
+            if (sinceActivity >= 30.0 && sinceRefresh >= 300.0)
+            {
+                ReinstallHook("PeriodicIdleRefresh");
+            }
         }
 
         public void EmergencyUnstickKeys()
@@ -327,6 +408,19 @@ namespace KeyboardDebouncerApp
 
         public void Stop()
         {
+            if (watchdogTimer != null)
+            {
+                watchdogTimer.Stop();
+                watchdogTimer.Dispose();
+                watchdogTimer = null;
+            }
+            if (eventsSubscribed)
+            {
+                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                SystemEvents.SessionSwitch -= OnSessionSwitch;
+                eventsSubscribed = false;
+            }
+            FlushLogs();
             UninstallHook();
             if (sinkWindow != null)
             {
@@ -468,6 +562,8 @@ namespace KeyboardDebouncerApp
                         ushort vKey = raw.keyboard.VKey;
                         bool isBreak = (raw.keyboard.Flags & NativeMethods.RI_KEY_BREAK) != 0;
 
+                        lastRawInputTicks = Stopwatch.GetTimestamp();
+
                         bool isTarget = IsTargetDevice(hDev);
                         lock (EngineLock)
                         {
@@ -494,7 +590,10 @@ namespace KeyboardDebouncerApp
         {
             if (hookHandle == IntPtr.Zero)
             {
-                hookDelegate = new NativeMethods.HookProc(HookCallback);
+                if (hookDelegate == null)
+                {
+                    hookDelegate = new NativeMethods.HookProc(HookCallback);
+                }
                 using (Process curProcess = Process.GetCurrentProcess())
                 using (ProcessModule curModule = curProcess.MainModule)
                 {
@@ -505,6 +604,41 @@ namespace KeyboardDebouncerApp
                         0
                     );
                 }
+                lastHookRefreshTicks = Stopwatch.GetTimestamp();
+                lastHookActivityTicks = lastHookRefreshTicks;
+            }
+        }
+
+        private void ReinstallHook(string reason)
+        {
+            if (hookDelegate == null)
+            {
+                hookDelegate = new NativeMethods.HookProc(HookCallback);
+            }
+
+            IntPtr newHook = IntPtr.Zero;
+            using (Process curProcess = Process.GetCurrentProcess())
+            using (ProcessModule curModule = curProcess.MainModule)
+            {
+                newHook = NativeMethods.SetWindowsHookEx(
+                    NativeMethods.WH_KEYBOARD_LL,
+                    hookDelegate,
+                    NativeMethods.GetModuleHandle(curModule.ModuleName),
+                    0
+                );
+            }
+
+            if (newHook != IntPtr.Zero)
+            {
+                IntPtr oldHook = hookHandle;
+                hookHandle = newHook;
+                if (oldHook != IntPtr.Zero)
+                {
+                    NativeMethods.UnhookWindowsHookEx(oldHook);
+                }
+                lastHookRefreshTicks = Stopwatch.GetTimestamp();
+                lastHookActivityTicks = lastHookRefreshTicks;
+                EnqueueLog(string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [WATCHDOG] Reinstalled keyboard hook ({1})", DateTime.Now, reason));
             }
         }
 
@@ -546,6 +680,8 @@ namespace KeyboardDebouncerApp
 
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
+            lastHookActivityTicks = Stopwatch.GetTimestamp();
+
             if (nCode >= 0 && IsActive)
             {
                 NativeMethods.KBDLLHOOKSTRUCT kb = (NativeMethods.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
@@ -639,6 +775,42 @@ namespace KeyboardDebouncerApp
             return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
         }
 
+        private void EnqueueLog(string logLine)
+        {
+            lock (logLock)
+            {
+                pendingLogLines.Enqueue(logLine);
+            }
+        }
+
+        private void FlushLogs()
+        {
+            List<string> batch = null;
+            lock (logLock)
+            {
+                if (pendingLogLines.Count == 0) return;
+                batch = new List<string>(pendingLogLines.Count);
+                while (pendingLogLines.Count > 0)
+                {
+                    batch.Add(pendingLogLines.Dequeue());
+                }
+            }
+
+            try
+            {
+                // Rotate log if larger than 2 MB to prevent disk/flush slowdowns
+                FileInfo fi = new FileInfo(LogFilePath);
+                if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                {
+                    string oldPath = LogFilePath + ".old";
+                    if (File.Exists(oldPath)) File.Delete(oldPath);
+                    File.Move(LogFilePath, oldPath);
+                }
+                File.AppendAllLines(LogFilePath, batch, Encoding.UTF8);
+            }
+            catch { }
+        }
+
         private void NotifyBounceBlocked(ushort vk, string reason, double intervalMs)
         {
             var evt = new BlockedBounceEvent
@@ -651,13 +823,9 @@ namespace KeyboardDebouncerApp
                 TargetPattern = TargetPattern
             };
 
-            try
-            {
-                string logLine = string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [BLOCKED] Key '{1}' (VK 0x{2:X2}) {3} ({4:F1}ms) on {5}",
-                    evt.Timestamp, evt.KeyName, evt.Vk, evt.Reason, evt.IntervalMs, evt.TargetPattern);
-                File.AppendAllText(LogFilePath, logLine + Environment.NewLine, Encoding.UTF8);
-            }
-            catch { }
+            string logLine = string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [BLOCKED] Key '{1}' (VK 0x{2:X2}) {3} ({4:F1}ms) on {5}",
+                evt.Timestamp, evt.KeyName, evt.Vk, evt.Reason, evt.IntervalMs, evt.TargetPattern);
+            EnqueueLog(logLine);
 
             if (BounceBlocked != null)
             {
